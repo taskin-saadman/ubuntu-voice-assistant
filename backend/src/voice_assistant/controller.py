@@ -1,14 +1,18 @@
 """One-turn asynchronous orchestration, with bounded waits and safe failures."""
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal, TypeVar, cast
 from uuid import UUID, uuid4
 
 from pydantic import Field
 
+from voice_assistant.agent.policy import Confirmations, Proposal, Rejected, ToolPolicy
+from voice_assistant.agent.tools import ToolError, ToolRegistry, ToolResult
 from voice_assistant.contracts import (
     Capture,
     ContextLimitExceeded,
@@ -19,16 +23,29 @@ from voice_assistant.contracts import (
     Playback,
     Schema,
     Synthesizer,
+    ToolCall,
+    ToolExchange,
+    ToolModel,
     Transcriber,
     VoiceActivityDetector,
 )
-from voice_assistant.events import ErrorCode, Event, EventBuffer, Failure
+from voice_assistant.events import (
+    ConfirmationRequest,
+    ErrorCode,
+    Event,
+    EventBuffer,
+    Failure,
+    ToolActivity,
+    ToolStatus,
+)
 from voice_assistant.state import AssistantState as State
 from voice_assistant.state import StateMachine
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
 Outcome = Literal["completed", "cancelled", "no_speech", "failed"]
+MAX_TOOL_CALLS = 3
+STEP_LIMIT_ANSWER = "I stopped after three steps. Tell me if you want me to continue."
 
 
 class Deadlines(Schema):
@@ -39,6 +56,7 @@ class Deadlines(Schema):
     generation: float = Field(default=60, gt=0, le=120, allow_inf_nan=False)
     synthesis: float = Field(default=30, gt=0, le=120, allow_inf_nan=False)
     playback: float = Field(default=120, gt=0, le=120, allow_inf_nan=False)
+    confirmation: float = Field(default=30, gt=0, le=120, allow_inf_nan=False)
     cleanup: float = Field(default=2, gt=0, le=30, allow_inf_nan=False)
 
 
@@ -101,10 +119,21 @@ class Controller:
     """
 
     def __init__(
-        self, components: TranscriptionComponents, deadlines: Deadlines | None = None
+        self,
+        components: TranscriptionComponents,
+        deadlines: Deadlines | None = None,
+        tools: ToolRegistry | None = None,
     ) -> None:
         self.components = components
         self.deadlines = deadlines or Deadlines()
+        self.tools = tools or ToolRegistry()
+        if self.tools and not (
+            isinstance(components, ConversationComponents) and isinstance(components.llm, ToolModel)
+        ):
+            raise ValueError("Tools require a language model that supports tool calls")
+        self._policy = ToolPolicy(self.tools)
+        self._confirmations = Confirmations()
+        self._confirmation: ConfirmationRequest | None = None
         self.events = EventBuffer()
         self._machine = StateMachine()
         self._microphone_enabled = False
@@ -122,6 +151,10 @@ class Controller:
     @property
     def draft(self) -> str:
         return self._draft
+
+    @property
+    def pending_confirmation(self) -> ConfirmationRequest | None:
+        return self._confirmation
 
     @property
     def state(self) -> State:
@@ -211,6 +244,11 @@ class Controller:
             return
         self._cancel.set()
         await self.wait()
+
+    def confirm(self, confirmation_id: str, approve: bool) -> None:
+        """Approve or decline the pending action; stale or expired IDs are rejected."""
+        if not self._confirmations.resolve(confirmation_id, approve):
+            raise ControllerRejected("No matching confirmation is pending")
 
     def reset(self) -> None:
         if self._closed or self.busy or self._cleanup_failed:
@@ -325,11 +363,14 @@ class Controller:
                 raise InvalidModelResponse()
             self._draft += delta
 
-        answer = await self._perform(
-            lambda: c.llm.respond(c.history.messages(), on_delta),
-            d.generation,
-            ErrorCode.LLM_UNAVAILABLE,
-        )
+        if self.tools:
+            answer = await self._agent(c, on_delta)
+        else:
+            answer = await self._perform(
+                lambda: c.llm.respond(c.history.messages(), on_delta),
+                d.generation,
+                ErrorCode.LLM_UNAVAILABLE,
+            )
         if not answer.strip() or len(answer) > 8192 or "<think>" in answer or "</think>" in answer:
             raise _StageFailed(
                 Failure(
@@ -359,6 +400,119 @@ class Controller:
             lambda: c.playback.play(spoken, on_started), d.playback, ErrorCode.PLAYBACK_FAILED
         )
 
+    def _tool(self, call: ToolCall, status: ToolStatus, detail: str | None = None) -> None:
+        self.events.append(
+            Event(
+                sequence=self.events.next_sequence,
+                turn_id=self._turn_id,
+                kind="tool",
+                tool=ToolActivity(call_id=call.id, tool=call.name, status=status, detail=detail),
+            )
+        )
+        # Tool names and outcomes only; arguments and results can hold user content.
+        logger.info("tool_call", extra={"tool": call.name, "tool_status": status})
+
+    async def _agent(self, c: ConversationComponents, on_delta: Callable[[str], None]) -> str:
+        """Let the model call allowlisted tools, at most MAX_TOOL_CALLS, then answer."""
+        model = cast(ToolModel, c.llm)
+        exchanges: list[ToolExchange] = []
+        attempts = 0
+        while True:
+            offered = self.tools.specs() if attempts < MAX_TOOL_CALLS else ()
+            self._draft = ""
+            reply = await self._perform(
+                partial(
+                    model.respond_with_tools,
+                    c.history.messages(),
+                    tuple(exchanges),
+                    offered,
+                    on_delta,
+                ),
+                self.deadlines.generation,
+                ErrorCode.LLM_UNAVAILABLE,
+            )
+            if isinstance(reply, str):
+                return reply
+            self._draft = ""
+            if not offered:
+                return STEP_LIMIT_ANSWER  # Tools were withdrawn but the model kept calling.
+            self._state(State.ACTING)
+            for call in reply.calls:
+                if attempts >= MAX_TOOL_CALLS:
+                    reason = "Step limit reached. Answer the user without more tools."
+                    self._tool(call, "rejected", reason)
+                    result = _result(ToolResult(ok=False, summary=reason))
+                else:
+                    attempts += 1
+                    result = await self._call(call)
+                exchanges.append(ToolExchange(call=call, result=result))
+            self._state(State.THINKING)
+
+    async def _call(self, call: ToolCall) -> str:
+        checked = self._policy.check(call)
+        if isinstance(checked, Rejected):
+            self._tool(call, "rejected", checked.reason)
+            return _result(ToolResult(ok=False, summary=checked.reason))
+        self._tool(call, "proposed", checked.describe())
+        if checked.needs_confirmation and not await self._ask(checked):
+            reason = "The user did not approve this action. Do not retry it."
+            self._tool(call, "declined")
+            return _result(ToolResult(ok=False, summary=reason))
+        self._tool(call, "started")
+        try:
+            result = await self._perform(
+                partial(self._execute, checked),
+                checked.tool.timeout + self.deadlines.cleanup,
+                ErrorCode.INTERNAL_ERROR,
+            )
+        except _Cancelled:
+            self._tool(call, "cancelled")
+            raise
+        self._tool(call, "finished" if result.ok else "failed", result.summary)
+        return _result(result)
+
+    async def _execute(self, proposal: Proposal) -> ToolResult:
+        try:
+            async with asyncio.timeout(proposal.tool.timeout):
+                result = await proposal.tool.run(proposal.arguments)
+        except ToolError as error:
+            return ToolResult(ok=False, summary=error.message)
+        except TimeoutError:
+            return ToolResult(ok=False, summary="The action took too long.")
+        except Exception:
+            return ToolResult(ok=False, summary="The action failed.")
+        if not isinstance(result, ToolResult):
+            return ToolResult(ok=False, summary="The action failed.")
+        return result
+
+    async def _ask(self, proposal: Proposal) -> bool:
+        seconds = self.deadlines.confirmation
+        pending = self._confirmations.request(proposal, seconds)
+        self._confirmation = ConfirmationRequest(
+            id=pending.id,
+            call_id=proposal.call.id,
+            tool=proposal.tool.name,
+            prompt=proposal.describe(),
+            expires_in=seconds,
+        )
+        self.events.append(
+            Event(
+                sequence=self.events.next_sequence,
+                turn_id=self._turn_id,
+                kind="confirmation",
+                confirmation=self._confirmation,
+            )
+        )
+        try:
+            try:
+                await self._perform(pending.decided.wait, seconds, ErrorCode.INTERNAL_ERROR)
+            except _StageFailed:
+                return False  # Expired: treated as a decline, not a turn failure.
+            return self._confirmations.consume(pending, proposal)
+        finally:
+            self._confirmation = None
+            self._confirmations.clear()
+
     async def _run(self) -> None:
         outcome: Outcome = "completed"
         try:
@@ -378,6 +532,8 @@ class Controller:
         finally:
             self.preparing_speech = False
             self._draft = ""
+            self._confirmation = None
+            self._confirmations.clear()
             # Also invalidate a playback callback retained by a misbehaving adapter.
             self._cancel.set()
             cleanup = [self.components.capture.abort]
@@ -418,3 +574,12 @@ class Controller:
                     outcome=outcome,
                 )
             )
+
+
+def _result(result: ToolResult) -> str:
+    """The JSON text returned to the model for one call."""
+    key = "result" if result.ok else "error"
+    body: dict[str, object] = {"ok": result.ok, key: result.summary}
+    if result.data:
+        body["data"] = result.data
+    return json.dumps(body, ensure_ascii=False)

@@ -1,7 +1,7 @@
 """Typed, replaceable component boundaries for the voice pipeline."""
 
 from collections.abc import Callable
-from typing import Literal, Protocol
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -93,3 +93,50 @@ class ConversationStore(Protocol):
     def append(self, message: Message) -> None: ...
     def messages(self) -> tuple[Message, ...]: ...
     def clear(self) -> None: ...
+
+
+TOOL_NAME = r"^[a-z][a-z0-9_]{0,39}$"
+
+
+class ToolSpec(Schema):
+    """One allowlisted tool as offered to the model; parameters is a JSON schema."""
+
+    name: str = Field(pattern=TOOL_NAME)
+    description: str = Field(min_length=1, max_length=200)
+    parameters: dict[str, object]
+
+
+class ToolCall(Schema):
+    """An unvalidated model proposal. arguments is raw JSON text, checked by policy."""
+
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=64)
+    arguments: str = Field(max_length=4096, repr=False)
+
+
+class ToolCalls(Schema):
+    calls: tuple[ToolCall, ...] = Field(min_length=1, max_length=3)
+
+
+class ToolExchange(Schema):
+    """A proposal and the JSON result returned to the model within one turn."""
+
+    call: ToolCall
+    result: str = Field(min_length=2, max_length=2048, repr=False)
+
+
+@runtime_checkable
+class ToolModel(Protocol):
+    """A language model that may answer in text or propose tool calls.
+
+    exchanges holds this turn's earlier calls and results, oldest first. With no
+    tools offered the model must answer in text.
+    """
+
+    async def respond_with_tools(
+        self,
+        messages: tuple[Message, ...],
+        exchanges: tuple[ToolExchange, ...],
+        tools: tuple[ToolSpec, ...],
+        on_delta: Callable[[str], None] | None = None,
+    ) -> str | ToolCalls: ...
