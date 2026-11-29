@@ -4,8 +4,17 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-from voice_assistant.contracts import ContextLimitExceeded, InvalidModelResponse, Message
-from voice_assistant.llm.client import LlamaClient
+from voice_assistant.contracts import (
+    ContextLimitExceeded,
+    InvalidModelResponse,
+    Message,
+    ToolCall,
+    ToolCalls,
+    ToolExchange,
+    ToolModel,
+    ToolSpec,
+)
+from voice_assistant.llm.client import TOOL_SYSTEM_PROMPT, LlamaClient
 from voice_assistant.llm.models import LlamaSettings
 from voice_assistant.llm.stream import AnswerParser, sse_data
 
@@ -302,5 +311,241 @@ async def test_exact_context_boundary_reserves_output_and_margin() -> None:
         server.tokens += 1
         with pytest.raises(ContextLimitExceeded):
             await client.respond(QUESTION)
+    finally:
+        await client.close()
+
+
+# Tool calling
+
+TOOLS = (
+    ToolSpec(
+        name="set_volume",
+        description="Set speaker volume.",
+        parameters={
+            "type": "object",
+            "properties": {"level": {"type": "integer"}},
+            "required": ["level"],
+            "additionalProperties": False,
+        },
+    ),
+)
+
+
+def tool(index: int, arguments: str = "", **header: object) -> dict[str, object]:
+    """One streamed tool-call fragment, shaped like llama.cpp's OpenAI-compatible output."""
+    fragment: dict[str, object] = {"index": index, "function": {"arguments": arguments}}
+    if "name" in header:
+        fragment.update(id=header.get("id", f"id{index}"), type=header.get("type", "function"))
+        fragment["function"] = {"name": header["name"], "arguments": arguments}
+    return fragment
+
+
+def calls_event(*fragments: dict[str, object], finish: str | None = None, **extra: object) -> str:
+    delta = {"tool_calls": list(fragments), **extra}
+    return json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
+
+TWO_CALLS = wire(
+    json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": None}}]}),
+    calls_event(tool(0, "{", name="set_volume", id="a")),
+    calls_event(tool(0, '"level"')),
+    calls_event(tool(0, ": 3")),
+    calls_event(tool(0, "0}")),
+    calls_event(tool(1, '{"app": "Fire', name="open_app", id="b")),
+    calls_event(tool(1, 'fox"}')),
+    calls_event(finish="tool_calls"),
+    "[DONE]",
+)
+
+
+async def test_fragmented_tool_calls_are_assembled() -> None:
+    server = Server(Stream(TWO_CALLS))
+    client = server.client()
+    try:
+        reply = await client.respond_with_tools(QUESTION, (), TOOLS)
+        assert reply == ToolCalls(
+            calls=(
+                ToolCall(id="a", name="set_volume", arguments='{"level": 30}'),
+                ToolCall(id="b", name="open_app", arguments='{"app": "Firefox"}'),
+            )
+        )
+        body = json.loads(server.calls[-1].content)
+        assert body["tools"] == [
+            {
+                "type": "function",
+                "function": {
+                    "name": "set_volume",
+                    "description": "Set speaker volume.",
+                    "parameters": TOOLS[0].parameters,
+                },
+            }
+        ]
+        assert body["messages"][0]["content"] == TOOL_SYSTEM_PROMPT
+        assert server.prompts[-1]["tools"] == body["tools"]  # Counted in the context budget.
+        assert server.stream.closed
+    finally:
+        await client.close()
+
+
+async def test_text_answer_with_tools_offered_and_without_tools() -> None:
+    for tools in (TOOLS, ()):
+        server = Server()
+        client = server.client()
+        pieces: list[str] = []
+        try:
+            assert await client.respond_with_tools(QUESTION, (), tools, pieces.append) == (
+                "Hello café 👋"
+            )
+            assert "".join(pieces) == "Hello café 👋"
+            body = json.loads(server.calls[-1].content)
+            assert ("tools" in body) is bool(tools)
+            assert body["messages"][0]["content"] == TOOL_SYSTEM_PROMPT
+        finally:
+            await client.close()
+
+
+async def test_text_before_tool_calls_is_dropped_and_missing_ids_are_filled() -> None:
+    server = Server(
+        Stream(
+            wire(
+                event("Sure, "),
+                calls_event({"index": 0, "function": {"name": "set_volume", "arguments": "{}"}}),
+                calls_event(finish="tool_calls"),
+                "[DONE]",
+            )
+        )
+    )
+    client = server.client()
+    try:
+        reply = await client.respond_with_tools(QUESTION, (), TOOLS)
+        assert reply == ToolCalls(calls=(ToolCall(id="call_0", name="set_volume", arguments="{}"),))
+    finally:
+        await client.close()
+
+
+async def test_exchanges_follow_the_request_and_are_never_dropped() -> None:
+    server = Server()
+    client = server.client()
+    call = ToolCall(id="a", name="set_volume", arguments='{"level": 30}')
+    exchange = ToolExchange(call=call, result='{"ok": true, "result": "Volume 30%"}')
+    history = (
+        Message(role="user", content="old question"),
+        Message(role="assistant", content="old answer"),
+        *QUESTION,
+    )
+    try:
+        await client.respond_with_tools(history, (exchange,), ())
+        messages = json.loads(server.calls[-1].content)["messages"]
+        assert [m["role"] for m in messages] == [
+            "system",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "tool",
+        ]
+        assert messages[4]["tool_calls"] == [
+            {
+                "id": "a",
+                "type": "function",
+                "function": {"name": "set_volume", "arguments": call.arguments},
+            }
+        ]
+        assert messages[5] == {"role": "tool", "tool_call_id": "a", "content": exchange.result}
+
+        server.tokens = 4096  # Exchanges must fit; only older pairs may be dropped.
+        with pytest.raises(ContextLimitExceeded):
+            await client.respond_with_tools(history, (exchange,), TOOLS)
+        assert all(len(p["messages"]) >= 4 for p in server.prompts[1:])  # type: ignore[arg-type]
+    finally:
+        await client.close()
+
+
+HEADER = tool(0, "{}", name="set_volume")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        wire(
+            calls_event(tool(1, "{}", name="set_volume")),
+            calls_event(finish="tool_calls"),
+            "[DONE]",
+        ),
+        wire(calls_event(HEADER), calls_event(HEADER), calls_event(finish="tool_calls"), "[DONE]"),
+        wire(calls_event(tool(0, "{}")), calls_event(finish="tool_calls"), "[DONE]"),
+        wire(calls_event(tool(0, "{}", name="set_volume", type="code")), "[DONE]"),
+        wire(calls_event(HEADER), calls_event(finish="stop"), "[DONE]"),
+        wire(calls_event(HEADER), calls_event(finish="length"), "[DONE]"),
+        wire(calls_event(HEADER), "[DONE]"),
+        wire(event("answer", finish="tool_calls"), "[DONE]"),
+        wire(calls_event(tool(0, "x" * 4097, name="set_volume"))),
+        wire(calls_event(HEADER), *[calls_event(tool(0, "x" * 4000))] * 2),
+        wire(calls_event(tool(8, "{}", name="set_volume"))),
+        wire(calls_event(HEADER, reasoning="private")),
+        wire(event(reasoning_content="private"), calls_event(HEADER, finish="tool_calls")),
+        wire(event(function_call={"name": "set_volume"})),
+        wire(event("<tool_call>{}</tool_call>", finish="stop"), "[DONE]"),
+    ],
+)
+async def test_malformed_tool_calls_are_rejected(data: bytes) -> None:
+    server = Server(Stream(data))
+    client = server.client()
+    try:
+        with pytest.raises(InvalidModelResponse):
+            await client.respond_with_tools(QUESTION, (), TOOLS)
+        assert server.stream.closed
+    finally:
+        await client.close()
+
+
+async def test_tool_calls_are_rejected_when_no_tools_were_offered() -> None:
+    for offered in ((), None):
+        server = Server(Stream(TWO_CALLS))
+        client = server.client()
+        try:
+            with pytest.raises(InvalidModelResponse):
+                if offered is None:
+                    await client.respond(QUESTION)
+                else:
+                    await client.respond_with_tools(QUESTION, (), offered)
+        finally:
+            await client.close()
+
+
+def test_client_satisfies_tool_model_protocol() -> None:
+    assert isinstance(LlamaClient(), ToolModel)
+
+
+def test_oversized_arguments_stop_the_stream_immediately() -> None:
+    parser = AnswerParser(tools=True)
+    parser.feed(calls_event(HEADER))
+    parser.feed(calls_event(tool(0, "x" * 4000)))
+    with pytest.raises(InvalidModelResponse):
+        parser.feed(calls_event(tool(0, "x" * 100)))
+
+
+async def test_calls_from_one_reply_are_grouped_into_one_message() -> None:
+    server = Server()
+    client = server.client()
+
+    def exchange(id: str, step: int) -> ToolExchange:
+        call = ToolCall(id=id, name="set_volume", arguments="{}")
+        return ToolExchange(call=call, step=step, result=f'{{"ok": true, "result": "{id}"}}')
+
+    try:
+        await client.respond_with_tools(
+            QUESTION, (exchange("a", 0), exchange("b", 0), exchange("c", 1)), ()
+        )
+        messages = json.loads(server.calls[-1].content)["messages"][2:]
+        assert [(m["role"], m.get("tool_call_id")) for m in messages] == [
+            ("assistant", None),
+            ("tool", "a"),
+            ("tool", "b"),
+            ("assistant", None),
+            ("tool", "c"),
+        ]
+        assert [c["id"] for c in messages[0]["tool_calls"]] == ["a", "b"]
+        assert [c["id"] for c in messages[3]["tool_calls"]] == ["c"]
     finally:
         await client.close()

@@ -115,13 +115,19 @@ class ToolCall(Schema):
 
 
 class ToolCalls(Schema):
-    calls: tuple[ToolCall, ...] = Field(min_length=1, max_length=3)
+    # Above the per-turn step cap so the controller, not the parser, reports the limit.
+    calls: tuple[ToolCall, ...] = Field(min_length=1, max_length=8)
 
 
 class ToolExchange(Schema):
-    """A proposal and the JSON result returned to the model within one turn."""
+    """A proposal and the JSON result returned to the model within one turn.
+
+    step numbers the model reply that proposed the call; calls from one reply are
+    sent back together, which lets the model report mixed outcomes accurately.
+    """
 
     call: ToolCall
+    step: int = Field(default=0, ge=0, le=8)
     result: str = Field(min_length=2, max_length=2048, repr=False)
 
 

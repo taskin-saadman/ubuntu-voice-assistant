@@ -417,7 +417,7 @@ class Controller:
         model = cast(ToolModel, c.llm)
         exchanges: list[ToolExchange] = []
         attempts = 0
-        while True:
+        for step in range(MAX_TOOL_CALLS + 1):
             offered = self.tools.specs() if attempts < MAX_TOOL_CALLS else ()
             self._draft = ""
             reply = await self._perform(
@@ -445,8 +445,10 @@ class Controller:
                 else:
                     attempts += 1
                     result = await self._call(call)
-                exchanges.append(ToolExchange(call=call, result=result))
+                exchanges.append(ToolExchange(call=call, step=step, result=result))
             self._state(State.THINKING)
+        # Each round with tools attempts at least one call, so this is unreachable.
+        raise AssertionError("agent loop exceeded its bounded rounds")
 
     async def _call(self, call: ToolCall) -> str:
         checked = self._policy.check(call)

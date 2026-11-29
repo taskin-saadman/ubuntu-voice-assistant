@@ -719,3 +719,52 @@ packaging and publication are not included.
 
 This update changes documentation only. `git diff --check` passed; the previously
 passing application checks were not repeated.
+
+## Agent step 2: tool calling with the local Qwen
+
+On 2026-11-29 the pinned llama.cpp server (`b1-620d222`, Qwen3-4B Q4_K_M, the
+documented command with `--jinja --reasoning off`) was started on loopback for
+these checks and stopped afterwards. A raw probe confirmed the stream format the
+parser expects: OpenAI-style `tool_calls` deltas with arguments split into small
+fragments, an `index` per call, and `finish_reason: "tool_calls"`.
+
+`backend/evals/tool_choice.py` runs synthetic phrases through the real
+`LlamaClient.respond_with_tools`, using the 14 tool schemas planned in
+`agent-plan.md` with inert handlers. Nothing on the laptop was changed. Each
+proposal goes through `ToolPolicy`, so invalid arguments are counted.
+
+| Run | Result | Notes |
+| --- | --- | --- |
+| First schema draft, 3 trials × 26 phrases | 68/78 | "a bit louder" set volume *to* 10%; "skip this song" chose `previous`; "launch the terminal" was refused in text; one "open Firefox" became `open_url` |
+| Clearer field and tool descriptions, 3 trials | 77/78 | One "down to 20 percent" became a relative change of −80 |
+| `level` described as "target percentage when the user says to N", plus grouped exchanges, **5 trials** | **130/130** | 100/100 phrases that should act, 30/30 that should not, 0 invalid arguments |
+
+In the final run, phrases outside the toolset (weather, email, deleting files) and
+general questions never produced a tool call. Single-call first-round latency had
+a median of 0.43 s and p95 of 0.82 s, measured from request to complete tool
+calls. The six phrases are not a latency distribution for whole turns.
+
+**Partial-failure answer.** In a second round where the first of two calls succeeded
+and the second failed, Qwen answered "The action failed." in 5 of 5 trials when each
+call was sent back as its own message. Sent back as one message with both results,
+it answered "Spotify opened, but turning the volume up to 70 failed." in 5 of 5. The
+client now groups calls by step.
+
+**Context cost.** With all 14 schemas, the prompt for "Open Firefox." is 1,598
+tokens, compared with 148 without tools. That leaves about 2,000 of the 4,096-token
+context for history after reserving 384 answer tokens plus the margin, so older
+turns are trimmed sooner when tools are on. GPU memory with the server loaded was
+3,100 of 4,096 MiB.
+
+**Limits.** The phrases are typed, so Whisper transcription errors are not
+included. The schemas are the planned ones; the real tools in steps 4–6 must keep
+the same descriptions or rerun this eval. 26 phrases do not cover the variety of
+real speech. Rerun with:
+
+```bash
+uv run --offline --locked python backend/evals/tool_choice.py --trials 5
+```
+
+Validation: 279 backend tests passed, including 23 new tool-call parser and client
+tests, with ruff, strict mypy (now including `backend/evals`), yamllint, zizmor
+and `git diff --check`.

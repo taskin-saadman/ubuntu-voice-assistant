@@ -472,6 +472,7 @@ async def test_step_limit_withdraws_tools_then_stops() -> None:
     assert [len(t) for t in fake.offered] == [len(registry), len(registry), 0]
     assert ("add_note", "rejected") in tool_events(controller)
     assert "Step limit" in json.loads(fake.seen[2][-1].result)["error"]
+    assert [e.step for e in fake.seen[2]] == [0, 0, 1, 1]
     messages = controller.components.history.messages()
     assert messages[-1].content == STEP_LIMIT_ANSWER
     assert controller.events.read()[-1].outcome == "completed"
