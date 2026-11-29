@@ -1,5 +1,10 @@
 export const states = ["idle", "listening", "transcribing", "thinking", "acting", "speaking", "error"] as const;
 export type AssistantState = typeof states[number];
+export const toolStatuses = ["proposed", "rejected", "started", "finished", "failed", "declined", "cancelled"] as const;
+export interface ToolActivity {
+  call_id: string; tool: string; status: typeof toolStatuses[number]; detail: string | null;
+}
+export interface Confirmation { id: string; call_id: string; tool: string; prompt: string; expires_in: number }
 export interface Snapshot {
   kind: "snapshot"; version: 1; sequence: number; state: AssistantState;
   busy: boolean; microphone_enabled: boolean; turn_id: string | null;
@@ -8,6 +13,7 @@ export interface Snapshot {
   outputs: { index: number; name: string; sample_rate: number }[];
   devices: { index: number; name: string; sample_rate: number }[];
   messages: { role: "user" | "assistant"; content: string }[];
+  confirmation: Confirmation | null; answering: boolean; tools: ToolActivity[];
 }
 export interface Ack { kind: "ack"; id: string; turn_id: string | null; error: string | null }
 export interface EventPacket {
@@ -44,7 +50,14 @@ export function parsePacket(raw: string): Packet {
     && p.devices.every(d => object(d) && Number.isInteger(d.index) && Number(d.index) >= 0
       && text(d.name, 256) && typeof d.sample_rate === "number")
     && Array.isArray(p.messages) && p.messages.length <= 20
-    && p.messages.every(m => object(m) && (m.role === "user" || m.role === "assistant") && text(m.content, 8192)))
+    && p.messages.every(m => object(m) && (m.role === "user" || m.role === "assistant") && text(m.content, 8192))
+    && (p.confirmation === null || (object(p.confirmation) && text(p.confirmation.id, 64)
+      && text(p.confirmation.call_id, 64) && text(p.confirmation.tool, 64) && text(p.confirmation.prompt, 300)
+      && typeof p.confirmation.expires_in === "number" && p.confirmation.expires_in > 0))
+    && typeof p.answering === "boolean"
+    && Array.isArray(p.tools) && p.tools.length <= 16
+    && p.tools.every(t => object(t) && text(t.call_id, 64) && text(t.tool, 64)
+      && toolStatuses.includes(t.status as ToolActivity["status"]) && nullableText(t.detail, 500)))
     return p as unknown as Snapshot;
   throw new Error("Invalid response");
 }

@@ -16,7 +16,7 @@ from voice_assistant.audio.models import CaptureError, InputDevice
 from voice_assistant.audio.output_models import OutputDevice, PlaybackError
 from voice_assistant.contracts import Message, Schema
 from voice_assistant.controller import Controller, ControllerRejected
-from voice_assistant.events import Event
+from voice_assistant.events import ConfirmationRequest, Event, ToolActivity
 from voice_assistant.speech.models import SpeechError
 from voice_assistant.state import AssistantState
 
@@ -49,11 +49,22 @@ class Authentication(Schema):
 class Command(Schema):
     id: UUID
     action: Literal[
-        "ping", "prepare", "device", "output", "microphone", "start", "release", "cancel", "reset"
+        "ping",
+        "prepare",
+        "device",
+        "output",
+        "microphone",
+        "start",
+        "release",
+        "cancel",
+        "reset",
+        "confirm",
     ]
     enabled: bool | None = Field(default=None, strict=True)
     device: int | None = Field(default=None, ge=0, strict=True)
     turn_id: UUID | None = None
+    confirmation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    approve: bool | None = Field(default=None, strict=True)
 
     @model_validator(mode="after")
     def check_arguments(self) -> "Command":
@@ -63,6 +74,10 @@ class Command(Schema):
             raise ValueError("Release/cancel require turn ownership")
         if self.action not in {"device", "output"} and self.device is not None:
             raise ValueError("Unexpected device")
+        if (self.action == "confirm") != (
+            self.confirmation_id is not None and self.approve is not None
+        ) or (self.action != "confirm" and (self.confirmation_id or self.approve is not None)):
+            raise ValueError("Confirm requires exactly an ID and a decision")
         return self
 
 
@@ -82,6 +97,9 @@ class Snapshot(Schema):
     outputs: tuple[OutputDevice, ...] = ()
     preparing_speech: bool = False
     draft: str = Field(default="", max_length=8192, repr=False)
+    confirmation: ConfirmationRequest | None = Field(default=None, repr=False)
+    answering: bool = False
+    tools: tuple[ToolActivity, ...] = Field(default=(), max_length=16, repr=False)
 
 
 class Packet(Schema):
@@ -116,6 +134,9 @@ class DesktopTransport:
             output_device=self.runtime.output_device,
             outputs=self.runtime.outputs,
             preparing_speech=c.preparing_speech,
+            confirmation=c.pending_confirmation,
+            answering=c.answering,
+            tools=c.tool_activity,
         )
 
     async def serve(self, socket: WebSocket) -> None:
@@ -223,7 +244,8 @@ class DesktopTransport:
             elif command.action == "start":
                 if not self.runtime.ready:
                     raise ControllerRejected("Load the speech model first")
-                turn_id = c.begin_turn()
+                # While a confirmation waits, hold-to-talk records the spoken yes/no.
+                turn_id = c.begin_answer() if c.pending_confirmation else c.begin_turn()
             elif command.action == "release":
                 assert command.turn_id is not None
                 c.release(command.turn_id)
@@ -231,6 +253,9 @@ class DesktopTransport:
                 await c.cancel(command.turn_id)
             elif command.action == "reset":
                 c.reset()
+            elif command.action == "confirm":
+                assert command.confirmation_id is not None and command.approve is not None
+                c.confirm(command.confirmation_id, command.approve)
         except (ControllerRejected, SpeechError, CaptureError, PlaybackError):
             return Packet(
                 kind="ack",

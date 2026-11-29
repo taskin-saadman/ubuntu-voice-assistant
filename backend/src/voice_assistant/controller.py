@@ -11,7 +11,14 @@ from uuid import UUID, uuid4
 
 from pydantic import Field
 
-from voice_assistant.agent.policy import Confirmations, Proposal, Rejected, ToolPolicy
+from voice_assistant.agent.policy import (
+    Confirmations,
+    PendingConfirmation,
+    Proposal,
+    Rejected,
+    ToolPolicy,
+    spoken_approval,
+)
 from voice_assistant.agent.tools import ToolError, ToolRegistry, ToolResult
 from voice_assistant.contracts import (
     Capture,
@@ -46,6 +53,7 @@ T = TypeVar("T")
 Outcome = Literal["completed", "cancelled", "no_speech", "failed"]
 MAX_TOOL_CALLS = 3
 STEP_LIMIT_ANSWER = "I stopped after three steps. Tell me if you want me to continue."
+MAX_ACTIVITY = 16
 
 
 class Deadlines(Schema):
@@ -134,6 +142,10 @@ class Controller:
         self._policy = ToolPolicy(self.tools)
         self._confirmations = Confirmations()
         self._confirmation: ConfirmationRequest | None = None
+        self._activity: list[ToolActivity] = []
+        self._answer_requested = asyncio.Event()
+        self._answer_released = asyncio.Event()
+        self._answering = False
         self.events = EventBuffer()
         self._machine = StateMachine()
         self._microphone_enabled = False
@@ -155,6 +167,16 @@ class Controller:
     @property
     def pending_confirmation(self) -> ConfirmationRequest | None:
         return self._confirmation
+
+    @property
+    def answering(self) -> bool:
+        """The microphone is recording a spoken yes/no for the pending confirmation."""
+        return self._answering
+
+    @property
+    def tool_activity(self) -> tuple[ToolActivity, ...]:
+        """Latest status of each tool call in the current or most recent turn."""
+        return tuple(self._activity)
 
     @property
     def state(self) -> State:
@@ -225,6 +247,7 @@ class Controller:
         if not self._microphone_enabled:
             raise ControllerRejected("Microphone is off")
         self._turn_id = uuid4()
+        self._activity = []
         self._cancel = asyncio.Event()
         self._released = asyncio.Event()
         self._task = asyncio.create_task(self._run(), name="voice-turn")
@@ -234,6 +257,22 @@ class Controller:
         # Duplicate releases are harmless; releases for older turns cannot affect this one.
         if turn_id == self._turn_id and self._task is not None and not self._task.done():
             self._released.set()
+            if self._answer_requested.is_set():
+                self._answer_released.set()
+
+    def begin_answer(self) -> UUID:
+        """Hold-to-talk while a confirmation is pending records a spoken yes/no."""
+        if (
+            self._closed
+            or self._confirmation is None
+            or self._turn_id is None
+            or self._answer_requested.is_set()
+        ):
+            raise ControllerRejected("No confirmation is waiting for a spoken answer")
+        if not self._microphone_enabled:
+            raise ControllerRejected("Microphone is off")
+        self._answer_requested.set()
+        return self._turn_id
 
     async def wait(self) -> None:
         if self._task is not None:
@@ -401,14 +440,27 @@ class Controller:
         )
 
     def _tool(self, call: ToolCall, status: ToolStatus, detail: str | None = None) -> None:
+        activity = ToolActivity(call_id=call.id, tool=call.name, status=status, detail=detail)
         self.events.append(
             Event(
                 sequence=self.events.next_sequence,
                 turn_id=self._turn_id,
                 kind="tool",
-                tool=ToolActivity(call_id=call.id, tool=call.name, status=status, detail=detail),
+                tool=activity,
             )
         )
+        # One row per call: later statuses replace the newest row for the same call ID.
+        # Model call IDs can repeat across rounds, so new proposals always add a row.
+        if status not in {"proposed", "rejected"}:
+            for index in range(len(self._activity) - 1, -1, -1):
+                if self._activity[index].call_id == call.id:
+                    self._activity[index] = activity
+                    break
+            else:
+                self._activity.append(activity)
+        else:
+            self._activity.append(activity)
+        del self._activity[:-MAX_ACTIVITY]
         # Tool names and outcomes only; arguments and results can hold user content.
         logger.info("tool_call", extra={"tool": call.name, "tool_status": status})
 
@@ -456,10 +508,12 @@ class Controller:
             self._tool(call, "rejected", checked.reason)
             return _result(ToolResult(ok=False, summary=checked.reason))
         self._tool(call, "proposed", checked.describe())
-        if checked.needs_confirmation and not await self._ask(checked):
-            reason = "The user did not approve this action. Do not retry it."
-            self._tool(call, "declined")
-            return _result(ToolResult(ok=False, summary=reason))
+        if checked.needs_confirmation:
+            approved, detail = await self._ask(checked)
+            if not approved:
+                reason = "The user did not approve this action. Do not retry it."
+                self._tool(call, "declined", detail)
+                return _result(ToolResult(ok=False, summary=reason))
         self._tool(call, "started")
         try:
             result = await self._perform(
@@ -487,16 +541,20 @@ class Controller:
             return ToolResult(ok=False, summary="The action failed.")
         return result
 
-    async def _ask(self, proposal: Proposal) -> bool:
+    async def _ask(self, proposal: Proposal) -> tuple[bool, str | None]:
+        """Ask before a risky action; returns approval and, if declined, why."""
         seconds = self.deadlines.confirmation
         pending = self._confirmations.request(proposal, seconds)
+        prompt = proposal.describe()
         self._confirmation = ConfirmationRequest(
             id=pending.id,
             call_id=proposal.call.id,
             tool=proposal.tool.name,
-            prompt=proposal.describe(),
+            prompt=prompt,
             expires_in=seconds,
         )
+        self._answer_requested = asyncio.Event()
+        self._answer_released = asyncio.Event()
         self.events.append(
             Event(
                 sequence=self.events.next_sequence,
@@ -505,15 +563,104 @@ class Controller:
                 confirmation=self._confirmation,
             )
         )
+        question: asyncio.Task[None] | None = None
+        if isinstance(self.components, Components):
+            text = prompt if prompt.endswith("?") else f"{prompt}?"
+            question = asyncio.create_task(self._say(self.components, f"{text} Say yes or no."))
+            self._track(cast(asyncio.Task[object], question), ErrorCode.PLAYBACK_FAILED)
+        heard: list[str] = []
         try:
             try:
-                await self._perform(pending.decided.wait, seconds, ErrorCode.INTERNAL_ERROR)
+                await self._perform(
+                    partial(self._decision, pending, question, heard),
+                    seconds,
+                    ErrorCode.CAPTURE_FAILED,
+                )
             except _StageFailed:
-                return False  # Expired: treated as a decline, not a turn failure.
-            return self._confirmations.consume(pending, proposal)
+                # Expiry or a failed spoken answer: a decline, not a turn failure.
+                return False, "No clear yes before the request expired."
+            if self._confirmations.consume(pending, proposal):
+                return True, None
+            return False, f'Heard "{heard[0][:200]}"' if heard else "Declined."
         finally:
             self._confirmation = None
             self._confirmations.clear()
+            await self._quiet(question)
+            if self._answer_requested.is_set():
+                self._answering = False
+                await self._release_microphone()
+
+    async def _decision(
+        self,
+        pending: PendingConfirmation,
+        question: asyncio.Task[None] | None,
+        heard: list[str],
+    ) -> None:
+        """Wait for a button decision, or record and transcribe a spoken one."""
+        decided = asyncio.create_task(pending.decided.wait())
+        requested = asyncio.create_task(self._answer_requested.wait())
+        try:
+            await asyncio.wait({decided, requested}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in (decided, requested):
+                waiter.cancel()
+            await asyncio.gather(decided, requested, return_exceptions=True)
+        if pending.decided.is_set():
+            return
+        # Stop the spoken question before opening the microphone.
+        await self._quiet(question)
+        c = self.components
+        await c.capture.start()
+        self._answering = True
+        await self._answer_released.wait()
+        audio = await c.capture.finish()
+        self._answering = False
+        transcript = ""
+        if audio.duration <= self.deadlines.recording and await c.vad.has_speech(audio):
+            transcript = (await c.stt.transcribe(audio)).strip()
+        if transcript:
+            heard.append(transcript)
+        # Resolving after expiry fails, so a slow yes still counts as no.
+        self._confirmations.resolve(pending.id, spoken_approval(transcript))
+
+    async def _say(self, c: Components, text: str) -> None:
+        """Speak a short prompt; failures are logged, since the panel also shows it."""
+        try:
+            async with asyncio.timeout(self.deadlines.synthesis):
+                audio = await c.tts.synthesize(text)
+            async with asyncio.timeout(self.deadlines.playback):
+                await c.playback.play(audio, lambda: None)
+        except Exception:
+            logger.warning("confirmation_prompt_failed")
+
+    async def _quiet(self, question: asyncio.Task[None] | None) -> None:
+        if question is None or question.done():
+            return
+        question.cancel()
+        await asyncio.wait({question}, timeout=self.deadlines.cleanup)
+        assert isinstance(self.components, Components)
+        try:
+            await self._perform(
+                self.components.playback.stop,
+                self.deadlines.cleanup,
+                ErrorCode.CLEANUP_FAILED,
+                cleanup=True,
+            )
+        except _StageFailed as error:
+            self._cleanup_failed = True
+            raise error
+
+    async def _release_microphone(self) -> None:
+        try:
+            await self._perform(
+                self.components.capture.abort,
+                self.deadlines.cleanup,
+                ErrorCode.CLEANUP_FAILED,
+                cleanup=True,
+            )
+        except _StageFailed as error:
+            self._cleanup_failed = True
+            raise error
 
     async def _run(self) -> None:
         outcome: Outcome = "completed"
@@ -536,6 +683,7 @@ class Controller:
             self._draft = ""
             self._confirmation = None
             self._confirmations.clear()
+            self._answering = False
             # Also invalidate a playback callback retained by a misbehaving adapter.
             self._cancel.set()
             cleanup = [self.components.capture.abort]

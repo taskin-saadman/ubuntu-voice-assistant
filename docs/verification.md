@@ -768,3 +768,37 @@ uv run --offline --locked python backend/evals/tool_choice.py --trials 5
 Validation: 279 backend tests passed, including 23 new tool-call parser and client
 tests, with ruff, strict mypy (now including `backend/evals`), yamllint, zizmor
 and `git diff --check`.
+
+## Agent step 3: confirmation UI and spoken answers
+
+Implemented on 2026-11-29 on `feat/agent-confirmation-ui`.
+
+**Automated checks.** 309 backend tests passed, 30 of them new, covering:
+
+- the spoken question, and a button decision interrupting it;
+- a failed question still allowing a button decision;
+- spoken yes, no, unclear and silent answers;
+- one spoken answer per confirmation, and none with the microphone off;
+- expiry and cancellation while recording an answer, both releasing the microphone;
+- one tool row per call;
+- the WebSocket confirm command, hold-to-answer, and malformed confirm commands.
+
+43 frontend tests passed, 11 of them new, covering the countdown, decisions, the
+disabled controls while answering, tool-row order and escaping, answering a
+pending confirmation while the turn is busy, the confirm command, and rejection
+of malformed snapshot fields. Ruff, strict mypy, yamllint, zizmor, `tsc`, the
+production frontend build and `git diff --check` passed. The agent and transport
+tests passed in 8 and 5 repeated runs respectively.
+
+**Rendered check.** The real transport and the Vite UI were run in the built-in
+browser against the test fakes: synthetic audio, a scripted model, and inert
+`add_note` and `wipe_notes` tools. The safe note ran immediately. The confirm tool
+showed the panel with a live countdown, "Hold to answer", and the tool rows
+between the request and the answer. Confirm ran it, and the turn finished at
+"Ready when you are" with no console errors. This did not use the microphone,
+speakers, Qwen, Piper or the native Tauri window.
+
+**Not verified.** Spoken questions and voice answers on real hardware, and Whisper's
+accuracy on short yes/no replies, are not verified. They need a real confirm tool;
+see the [agent confirmation checklist](desktop-development.md#agent-confirmation-acceptance).
+Rust code was not changed, so the native build was not repeated.

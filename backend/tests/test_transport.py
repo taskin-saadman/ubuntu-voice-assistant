@@ -1,4 +1,5 @@
 import asyncio
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -9,7 +10,7 @@ from voice_assistant.api import create_app
 from voice_assistant.audio.models import InputDevice
 from voice_assistant.audio.output_models import OutputDevice
 from voice_assistant.controller import Controller, TranscriptionComponents
-from voice_assistant.transport import DesktopTransport
+from voice_assistant.transport import Command, DesktopTransport
 
 from .fakes import FakeEngines
 
@@ -283,3 +284,100 @@ def test_disconnect_cancels_playback_and_preserves_completed_answer() -> None:
         client.portal.call(runtime.controller.wait)
     assert not runtime.fake.playing and not runtime.controller.microphone_enabled
     assert runtime.controller.components.history.messages()[-1].role == "assistant"
+
+
+def agent_runtime(*replies: object) -> tuple[FakeRuntime, Any]:
+    from .test_agent import FakeAgent, Inert
+
+    runtime = FakeRuntime()
+    fake = FakeAgent(*replies)  # type: ignore[arg-type]
+    inert = Inert()
+    runtime.fake = fake
+    runtime.controller = Controller(fake.components(), tools=inert.registry())
+    return runtime, inert
+
+
+def wait_snapshot(socket: Any, ready: Any) -> dict[str, Any]:
+    for _ in range(200):
+        snapshot = receive(socket, "snapshot")
+        if ready(snapshot):
+            return snapshot
+    raise AssertionError("Expected snapshot was not received")
+
+
+def start_turn(socket: Any) -> str:
+    socket.send_json({"version": 1, "token": TOKEN})
+    receive(socket, "snapshot")
+    command(socket, "prepare")
+    command(socket, "microphone", enabled=True)
+    turn: str = command(socket, "start")["turn_id"]
+    command(socket, "release", turn_id=turn)
+    return turn
+
+
+def test_button_confirmation_over_websocket() -> None:
+    from .test_agent import call, calls
+
+    runtime, inert = agent_runtime(calls(call("wipe_notes")), "Done.")
+    with TestClient(create_app(desktop=DesktopTransport(runtime, TOKEN))) as client:
+        with client.websocket_connect("ws://127.0.0.1/session", headers=ORIGIN) as socket:
+            start_turn(socket)
+            pending = wait_snapshot(socket, lambda s: s["confirmation"])
+            request = pending["confirmation"]
+            assert request["tool"] == "wipe_notes" and request["prompt"] == "Run wipe_notes"
+            assert pending["state"] == "acting" and pending["answering"] is False
+            assert [t["status"] for t in pending["tools"]] == ["proposed"]
+            stale = command(socket, "confirm", confirmation_id="stale", approve=True)
+            assert stale["error"] is not None
+            assert inert.ran == []
+            ack = command(socket, "confirm", confirmation_id=request["id"], approve=True)
+            assert ack["error"] is None
+            done = wait_snapshot(socket, lambda s: s["state"] == "idle" and not s["busy"])
+            assert done["confirmation"] is None
+            assert [(t["tool"], t["status"]) for t in done["tools"]] == [("wipe_notes", "finished")]
+            replay = command(socket, "confirm", confirmation_id=request["id"], approve=True)
+            assert replay["error"] is not None
+    assert inert.ran == ["wipe"]
+
+
+def test_hold_to_talk_answers_a_pending_confirmation() -> None:
+    from .test_agent import call, calls
+
+    runtime, inert = agent_runtime(calls(call("wipe_notes")), "Okay, I won't.")
+    with TestClient(create_app(desktop=DesktopTransport(runtime, TOKEN))) as client:
+        with client.websocket_connect("ws://127.0.0.1/session", headers=ORIGIN) as socket:
+            turn = start_turn(socket)
+            wait_snapshot(socket, lambda s: s["confirmation"])
+            runtime.fake.text = "no thanks"
+            answer = command(socket, "start")
+            assert answer["error"] is None and answer["turn_id"] == turn
+            assert command(socket, "start")["error"] is not None  # Already answering.
+            # Acks skip interleaved snapshots, so check recording state directly.
+            for _ in range(200):
+                if runtime.controller.answering:
+                    break
+                time.sleep(0.01)
+            assert runtime.controller.answering
+            command(socket, "release", turn_id=turn)
+            done = wait_snapshot(socket, lambda s: s["state"] == "idle" and not s["busy"])
+            assert done["tools"][-1]["status"] == "declined"
+            assert done["tools"][-1]["detail"] == 'Heard "no thanks"'
+    assert inert.ran == [] and not runtime.fake.capturing
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"action": "confirm"},
+        {"action": "confirm", "confirmation_id": "abc"},
+        {"action": "confirm", "approve": True},
+        {"action": "confirm", "confirmation_id": "a b", "approve": True},
+        {"action": "confirm", "confirmation_id": "x" * 65, "approve": True},
+        {"action": "confirm", "confirmation_id": "abc", "approve": "yes"},
+        {"action": "reset", "confirmation_id": "abc"},
+        {"action": "start", "approve": False},
+    ],
+)
+def test_malformed_confirm_commands_are_rejected(arguments: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        Command.model_validate({"id": str(uuid4()), **arguments})

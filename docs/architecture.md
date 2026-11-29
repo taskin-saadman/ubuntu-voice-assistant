@@ -380,8 +380,7 @@ request all count as no, and the model is told the action was not approved.
 500 characters. That detail is user-visible text and may contain user content,
 like messages. Logs record only the tool name and status.
 
-Not yet done: the transport `confirm` command, snapshot field, UI, spoken
-confirmation questions and voice approval (step 3), and any real tools (steps 4–6).
+Not yet done: real tools (steps 4–6).
 
 ### LLM tool calling
 
@@ -413,3 +412,50 @@ them), and the client sends each step's calls as **one** assistant message follo
 by their results. With one message per call, Qwen reported only the last result.
 The tool specs are part of the template and tokenizer count, so the context budget
 includes them.
+
+### Confirmation UI and spoken answers
+
+Step 3 connects confirmations to the desktop.
+
+**Spoken question.** With the full voice pipeline, `_ask` starts speaking
+`"<prompt>? Say yes or no."` in a tracked background task while the turn waits in
+`acting`. A failure to speak the question is logged without content and does not
+fail the turn, since the panel shows the same prompt. Playback stops before the
+microphone opens for a spoken answer, and before the turn continues after a
+decision.
+
+**Spoken answer.** While a confirmation is pending, `controller.begin_answer()`
+lets the transport's existing `start` command record a reply inside the same turn.
+It allows one answer per confirmation, only with the microphone on, and returns
+the current turn ID. Releasing that turn ID ends the recording. The reply goes
+through the normal VAD and Whisper stages, and only a whole reply from a short
+fixed list counts as approval (`spoken_approval`: "yes", "yes please", "yeah",
+"yep", "sure", "confirm", "do it", "yes do it", "go ahead"). Anything else counts
+as no: silence, "no", "maybe", a misheard word, or "yes but…".
+
+The whole wait, including the recording, is bounded by `Deadlines.confirmation`.
+The `Confirmations` expiry also rejects a yes that arrives late. Expiry, capture
+failure, cancellation and microphone-off all release the microphone and count as
+a decline. `answering` is true only while that reply is being recorded.
+
+**Decline details.** The `declined` tool status records why: `Heard "<transcript>"`
+for a spoken reply, `Declined.` for the Cancel button or silence, or
+`No clear yes before the request expired.`.
+
+**Transport.** The new `confirm` command carries exactly a `confirmation_id`
+(1–64 URL-safe characters) and an `approve` boolean; any other combination is a
+malformed command. A stale, replayed or expired ID returns a control error, and
+the UI shows that as a note. Snapshots add `confirmation`, `answering` and
+`tools`. `tools` lists up to 16 rows, one per call for the latest turn: a later
+status replaces the newest row with the same call ID, while a new proposal always
+adds a row, since model call IDs can repeat across rounds. Snapshots stay
+authoritative after reconnects and event gaps.
+
+**Desktop.** In `acting` the orb turns cyan-green. With a confirmation pending, a
+"Needs your OK" panel (`role="alertdialog"`) shows the prompt, a countdown and
+Cancel/Confirm buttons, and the talk button becomes "Hold to answer". While the
+reply is being recorded, the buttons and the hold control are disabled. Stop,
+Escape, focus loss and microphone-off cancel the turn, which declines the pending
+action. Tool rows appear between the latest request and its answer, with escaped
+text and a status icon plus words. Nothing receives focus automatically, so a
+stray Enter cannot confirm.

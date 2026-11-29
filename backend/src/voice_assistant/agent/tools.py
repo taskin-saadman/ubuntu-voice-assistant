@@ -43,7 +43,8 @@ class Tool[A: Schema]:
     """One narrow capability.
 
     run receives validated arguments, must honour cancellation and must never pass
-    model text to a shell. describe returns the plain-words confirmation prompt.
+    model text to a shell. describe returns a short imperative phrase, such as
+    "Lock the screen", which is shown and spoken as the question "Lock the screen?".
     """
 
     name: str

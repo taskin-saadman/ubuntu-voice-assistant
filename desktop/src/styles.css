@@ -67,3 +67,18 @@ footer { color: #96a6bc; font-size: 10px; margin-top: 22px; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
 .speaking .orb { animation: breathe 1.2s ease-in-out infinite alternate; }
+
+.acting .orb { box-shadow: 0 0 55px #6fe3c477, inset 2px 3px 18px #b8fff08a; }
+.acting .orb-ring { border-top-color: #7fe3c8; border-right-color: #7fe3c855; animation: rotate 1.1s linear infinite; }
+.confirm { width: 100%; max-width: 340px; margin: 0 0 22px; padding: 16px 18px; border-radius: 16px; text-align: left;
+  border: 1px solid #f0c48a66; background: linear-gradient(140deg, #4a3a2455, #1d1a2a88); }
+.confirm .eyebrow { color: #f3d3a5; }
+.confirm-prompt { font-size: 16px; font-weight: 500; margin: 8px 0 4px; overflow-wrap: anywhere; }
+.confirm .small { margin: 0 0 14px; }
+.confirm-actions { display: flex; gap: 10px; justify-content: flex-end; }
+.approve { border: 1px solid #9ff0d4aa; border-radius: 9px; color: #04140f; padding: 10px 18px; font-size: 12px; font-weight: 600; background: #8fe6c8; }
+.tool-row { display: flex; gap: 10px; align-items: baseline; margin: 10px 0 10px 16px; font-size: 12px; color: #c9d6ea; }
+.tool-icon { width: 18px; height: 18px; flex: none; display: grid; place-items: center; border-radius: 50%; font-size: 10px; background: #33425f; }
+.tool-row.finished .tool-icon { background: #2d6b5c; color: #c9ffeb; }
+.tool-row.failed .tool-icon, .tool-row.rejected .tool-icon, .tool-row.declined .tool-icon { background: #6b3a3a; color: #ffd9d4; }
+.tool-detail { display: block; color: #a3b3ca; margin-top: 3px; overflow-wrap: anywhere; }

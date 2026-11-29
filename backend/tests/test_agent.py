@@ -8,7 +8,13 @@ from typing import Any
 
 import pytest
 from pydantic import Field
-from voice_assistant.agent.policy import Confirmations, Proposal, Rejected, ToolPolicy
+from voice_assistant.agent.policy import (
+    Confirmations,
+    Proposal,
+    Rejected,
+    ToolPolicy,
+    spoken_approval,
+)
 from voice_assistant.agent.tools import (
     MAX_TOOLS,
     Permission,
@@ -436,7 +442,7 @@ async def test_cancel_or_microphone_off_while_confirming(how: str) -> None:
     assert controller.pending_confirmation is None
     with pytest.raises(ControllerRejected):
         controller.confirm(confirmation_id, True)
-    assert inert.ran == [] and "tts" not in fake.calls
+    assert inert.ran == [] and fake.calls.count("tts") == 1  # Only the question was spoken.
     assert controller.state == State.IDLE
 
 
@@ -502,3 +508,154 @@ class _PlainModel:
         self, messages: tuple[Message, ...], on_delta: Callable[[str], None] | None = None
     ) -> str:
         return "answer"
+
+
+# Spoken confirmation questions and voice answers
+
+
+@pytest.mark.parametrize(
+    "transcript,approved",
+    [
+        ("Yes.", True),
+        ("yes please", True),
+        ("Yeah!", True),
+        ("  Do it. ", True),
+        ("Go ahead", True),
+        ("no", False),
+        ("No, yes", False),
+        ("yes but not the old ones", False),
+        ("guess", False),
+        ("", False),
+    ],
+)
+def test_only_a_clear_spoken_yes_approves(transcript: str, approved: bool) -> None:
+    assert spoken_approval(transcript) is approved
+
+
+async def start_confirmation(fake: FakeAgent, controller: Controller) -> str:
+    await controller.set_microphone(True)
+    controller.release(controller.begin_turn())
+    return await wait_for_confirmation(controller)
+
+
+async def test_question_is_spoken_and_button_approval_interrupts_it() -> None:
+    fake = FakeAgent(calls(call("wipe_notes")), "Done.")
+    fake.gates["play"] = asyncio.Event()
+    inert = Inert()
+    controller, _ = make(fake, inert)
+    confirmation_id = await start_confirmation(fake, controller)
+    await fake.reached("play")
+    assert fake.calls[-3:] == ["tts", "play_start", "play"]
+    assert controller.state == State.ACTING  # Asking is not the answer's speaking state.
+    controller.confirm(confirmation_id, True)
+    await until(lambda: inert.ran == ["wipe"])
+    assert "stop" in fake.calls and not fake.playing  # Question silenced before acting.
+    fake.gates["play"].set()
+    await controller.wait()
+    assert controller.events.read()[-1].outcome == "completed"
+    assert fake.calls.count("tts") == 2  # The question, then the answer.
+
+
+async def test_failed_question_speech_still_allows_button_answer() -> None:
+    fake = FakeAgent(calls(call("wipe_notes")), "Done.")
+    fake.fail_at = "tts"
+    inert = Inert()
+    controller, _ = make(fake, inert)
+    confirmation_id = await start_confirmation(fake, controller)
+    await until(lambda: "tts" in fake.calls)
+    fake.fail_at = None
+    controller.confirm(confirmation_id, True)
+    await controller.wait()
+    assert inert.ran == ["wipe"]
+    assert all(e.kind != "error" for e in controller.events.read())
+
+
+@pytest.mark.parametrize(
+    "transcript,speech,ran,detail",
+    [
+        ("Yes please.", True, ["wipe"], None),
+        ("Maybe later", True, [], 'Heard "Maybe later"'),
+        ("No.", True, [], 'Heard "No."'),
+        ("Yes.", False, [], "Declined."),  # Silence: VAD rejects, STT never runs.
+    ],
+)
+async def test_spoken_answer_decides_confirmation(
+    transcript: str, speech: bool, ran: list[str], detail: str | None
+) -> None:
+    fake = FakeAgent(calls(call("wipe_notes")), "Okay.")
+    inert = Inert()
+    controller, _ = make(fake, inert)
+    await start_confirmation(fake, controller)
+    fake.text, fake.speech = transcript, speech
+    turn = controller.begin_answer()
+    assert turn == controller.turn_id
+    with pytest.raises(ControllerRejected):
+        controller.begin_answer()  # One spoken answer per confirmation.
+    await until(lambda: controller.answering)
+    assert fake.capturing
+    controller.release(turn)
+    await controller.wait()
+    assert inert.ran == ran
+    assert not controller.answering and not fake.capturing
+    last = controller.tool_activity[-1]
+    assert last.status == ("finished" if ran else "declined")
+    assert last.detail == ("Wiped" if ran else detail)
+
+
+async def test_spoken_answer_requires_pending_confirmation_and_microphone() -> None:
+    fake = FakeAgent(calls(call("wipe_notes")), "Okay.")
+    controller, _ = make(fake, Inert())
+    with pytest.raises(ControllerRejected):
+        controller.begin_answer()
+    await start_confirmation(fake, controller)
+    controller._microphone_enabled = False  # Simulate the transport's view after mic-off.
+    with pytest.raises(ControllerRejected, match="Microphone is off"):
+        controller.begin_answer()
+    controller._microphone_enabled = True
+    await controller.cancel()
+
+
+async def test_expiry_while_recording_answer_releases_microphone() -> None:
+    fake = FakeAgent(calls(call("wipe_notes")), "Okay.")
+    inert = Inert()
+    controller, _ = make(fake, inert, Deadlines(confirmation=0.1))
+    await start_confirmation(fake, controller)
+    fake.text = "Yes"
+    controller.begin_answer()
+    await until(lambda: controller.answering)
+    await controller.wait()  # Never released: the request expires mid-recording.
+    assert inert.ran == []
+    assert not controller.answering and not fake.capturing
+    assert controller.tool_activity[-1].status == "declined"
+    assert controller.events.read()[-1].outcome == "completed"
+
+
+async def test_cancel_while_recording_answer() -> None:
+    fake = FakeAgent(calls(call("wipe_notes")), "Okay.")
+    inert = Inert()
+    controller, _ = make(fake, inert)
+    await start_confirmation(fake, controller)
+    controller.begin_answer()
+    await until(lambda: controller.answering)
+    await controller.set_microphone(False)
+    assert controller.events.read()[-1].outcome == "cancelled"
+    assert inert.ran == [] and not fake.capturing and not controller.answering
+
+
+async def test_tool_activity_keeps_one_row_per_call_for_the_latest_turn() -> None:
+    fake = FakeAgent(
+        calls(call("add_note", {"text": "a"}, id="c0")),
+        calls(call("add_note", {"text": "b"}, id="c0"), call("rm_rf", id="c1")),
+        "Done.",
+    )
+    controller, _ = make(fake, Inert())
+    await run_turn(controller)
+    assert [(a.call_id, a.tool, a.status) for a in controller.tool_activity] == [
+        ("c0", "add_note", "finished"),
+        ("c0", "add_note", "finished"),
+        ("c1", "rm_rf", "rejected"),
+    ]
+    fake.replies = ["Plain answer."]
+    controller.release(controller.begin_turn())
+    await controller.wait()
+    assert controller.tool_activity == ()

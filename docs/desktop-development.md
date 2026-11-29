@@ -328,3 +328,26 @@ speech, independent of microphone use. The worker now maps the final buffer's re
 clock when the completion callback is missing and the stream clock freezes. Test headset-microphone recognition,
 profile transitions and audible final-word completion separately; passing the laptop
 microphone/AirPods output combination does not verify those behaviors.
+
+## Agent confirmation acceptance
+
+The desktop runtime registers no tools until step 4, so a real confirmation cannot
+appear yet. Once `lock_screen` (a confirm tool) exists, check these on the laptop
+with Qwen, the backend and the desktop running:
+
+1. Say "Lock my screen." The orb shows Acting, the "Needs your OK" panel appears
+   with "Lock the screen?", and the question is spoken through the selected output.
+2. Click **Cancel**. The screen stays unlocked, the tool row shows "Not approved",
+   and the spoken answer says the action wasn't done.
+3. Repeat and click **Confirm** while the question is still playing. The question
+   stops, then the screen locks.
+4. Repeat, then hold **Hold to answer** and say "yes". The question stops before the
+   microphone opens, and the screen locks.
+5. Repeat and say "no", then "maybe". Neither locks the screen, and the row shows
+   what was heard.
+6. Repeat and wait 30 seconds without answering. The panel disappears, nothing runs,
+   and the row says the request expired.
+7. Repeat, then press Escape, click Stop, or switch windows while the panel is
+   open. The turn is cancelled, the microphone turns off, and nothing runs.
+8. Repeat while holding to answer and release only after 30 seconds. The
+   microphone indicator turns off at expiry.
