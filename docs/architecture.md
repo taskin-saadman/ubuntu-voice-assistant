@@ -380,6 +380,36 @@ request all count as no, and the model is told the action was not approved.
 500 characters. That detail is user-visible text and may contain user content,
 like messages. Logs record only the tool name and status.
 
-Not yet done: `LlamaClient` tool-call parsing (step 2); the transport `confirm`
-command, snapshot field, UI, spoken confirmation questions and voice approval
-(step 3); and any real tools (steps 4–6).
+Not yet done: the transport `confirm` command, snapshot field, UI, spoken
+confirmation questions and voice approval (step 3), and any real tools (steps 4–6).
+
+### LLM tool calling
+
+`LlamaClient` implements `ToolModel` (step 2). `respond` is unchanged and still
+rejects any tool call. `respond_with_tools` sends the specs as OpenAI-style
+`tools`, which the server's `--jinja` Qwen3 template turns into its tool-call
+format, and uses `TOOL_SYSTEM_PROMPT`. That prompt allows tools only for requested
+actions, says to admit when no tool fits, and forbids claiming any action whose
+result was not `ok`.
+
+`AnswerParser(tools=True)` assembles llama.cpp's streamed `tool_calls` deltas. The
+first fragment of each call carries its `index`, `id`, `type` and `name`, and later
+fragments append argument text. The parser rejects:
+
+- a skipped index or a second header for the same call;
+- more than 8 calls, or more than 4 KB of arguments for one call, at the moment
+  the limit is crossed;
+- a `finish_reason` other than `tool_calls` when calls are present, or other than
+  `stop` when they are not;
+- reasoning, legacy `function_call`, and control markers, as before.
+
+Text streamed before the calls is dropped. Calls are accepted only when tools were
+offered in that request. The parser allows up to 8 calls so that the controller,
+not the parser, reports the 3-call step limit to the model.
+
+This turn's exchanges follow the latest user message and are never trimmed; only
+older history pairs are. Exchanges carry a `step` (the model reply that proposed
+them), and the client sends each step's calls as **one** assistant message followed
+by their results. With one message per call, Qwen reported only the last result.
+The tool specs are part of the template and tokenizer count, so the context budget
+includes them.

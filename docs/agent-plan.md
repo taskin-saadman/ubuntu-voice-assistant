@@ -1,6 +1,6 @@
 # Agentic assistant plan
 
-Status: step 1 (tool framework) implemented; steps 2–7 not started. This plan turns the voice assistant into an agent
+Status: steps 1 (tool framework) and 2 (LLM tool calling) implemented; steps 3–7 not started. This plan turns the voice assistant into an agent
 that can carry out simple desktop actions by voice. It builds on the accepted Phase 5
 push-to-talk flow and follows the tool-safety rules in `AGENTS.md`.
 
@@ -125,6 +125,10 @@ Logs record tool names, outcomes and timings only, never arguments, notes or tra
    setup and verification docs.
 
 Each step is its own PR with CI, like phases 3–5.
+
+Step 2 result: with the schema wording now in `backend/evals/tool_choice.py`, Qwen
+chose correctly in 130 of 130 trials. Steps 4–6 must reuse those descriptions. See
+[verification](verification.md#agent-step-2-tool-calling-with-the-local-qwen).
 
 ## Tests (in addition to today's suite)
 
