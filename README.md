@@ -1,23 +1,68 @@
 # Ubuntu Voice Assistant
 
-A planned private, local voice assistant for Ubuntu using Qwen3-4B through
-llama.cpp, faster-whisper, Piper, FastAPI and React/Tauri 2.
+A private, fully offline voice assistant for Ubuntu: speak, get a transcript
+(faster-whisper), an answer (Qwen3-4B via llama.cpp), and a spoken reply (Piper),
+all on-device.
 
-The repository contains a tested controller foundation and a local health API.
-The recorded-audio Whisper → Qwen → Piper pipeline has also been tested separately
-on the target laptop, including a restart with Wi-Fi disabled. Capture, VAD and
-Whisper now connect through a local transcription diagnostic and an authenticated
-React push-to-talk interface. Phase 4 connects streamed Qwen replies through llama.cpp;
-Phase 5 adds CPU Piper synthesis, selected-device playback and cancellation.
-Native checks with generated audio pass; the user has accepted desktop replies, follow-up context, Stop/Escape
-cancellation and server-down recovery.
-The Tauri shell builds and renders on the laptop. The user has accepted native
-transcription, silence handling, Escape/focus-loss cancellation and retry. Phase 5
-manual acceptance now includes spoken answers, playback cancellation/recovery,
-output-device checks and a Wi-Fi-disabled restart. AirPods playback and microphone
-use also pass, with occasional recognition errors remaining a known limitation.
-See the
-[verification results and limitations](docs/verification.md).
+**Stack:** Python/FastAPI backend, React + Tauri 2 desktop app, CI via GitHub Actions.
+
+<!-- TODO: record a short demo (push-to-talk, transcript, streamed reply, spoken answer) and save it as docs/demo.gif -->
+![Demo](docs/demo.gif)
+
+## Quick start
+
+The full assistant runs as three local processes: a llama.cpp server for Qwen, the
+Python backend, and the desktop app. The
+[desktop development guide](docs/desktop-development.md) walks through each step:
+
+1. [Start Qwen](docs/desktop-development.md#start-qwen) with llama.cpp.
+2. [Start the backend](docs/desktop-development.md#start-the-backend) and copy the
+   connection key it prints.
+3. Open the [native Tauri window](docs/desktop-development.md#native-tauri-development-window)
+   or the [browser preview](docs/desktop-development.md#browser-development-preview),
+   paste the key, load the speech model, enable the microphone, and hold to talk.
+
+First-time setup (Python environment, models, audio devices) is covered in
+[Development with uv](#development-with-uv) and
+[Ubuntu audio setup](docs/setup-ubuntu.md).
+
+## What works
+
+- Push-to-talk recording from the desktop app, with input-device selection
+- Local Whisper transcription with Silero silence filtering
+- Streamed Qwen replies with follow-up context across turns
+- Piper speech playback with output-device selection
+- Stop and Escape cancellation of recording, generation, and playback
+- Recovery when the Qwen server goes down, without restarting the backend
+- Runs with Wi-Fi disabled; no network access is needed after setup
+- AirPods (Bluetooth) input and output
+
+## Known limitations
+
+- Speech recognition occasionally mishears words.
+- Real GPU, microphone, and playback checks are verified manually on the target
+  laptop, not in CI. CI uses fake adapters and synthetic audio.
+
+See the [verification results and limitations](docs/verification.md) for the full
+record of hardware, models, and acceptance checks.
+
+## What's next
+
+<!-- TODO: fill in the roadmap -->
+- _Roadmap coming soon._
+
+## Documentation
+
+- [Architecture and lifecycle](docs/architecture.md): controller interfaces, event
+  schemas, cancellation, and error recovery
+- [Desktop development](docs/desktop-development.md): running the full assistant and
+  manual acceptance checklists
+- [Ubuntu audio setup](docs/setup-ubuntu.md): device enumeration, model requirements,
+  and audio diagnostics
+- [Verification results](docs/verification.md): what was tested on the target laptop
+  and how
+- [Development tooling](docs/development-tooling.md): licenses, network access, and
+  the CI/CD roadmap
 
 ## Development with uv
 
@@ -43,35 +88,18 @@ and include both the manifest and lockfile in the change. Use `uv run` for
 backend commands. Node/npm and Cargo manage the frontend and Tauri dependencies;
 see the [desktop development guide](docs/desktop-development.md).
 
-## Run the Phase 2 health server
-
-```bash
-uv run --locked python -m voice_assistant
-```
-
-The supported launcher binds to `127.0.0.1:8765`. It does not load models or open
-audio devices. In another terminal:
-
-```bash
-curl --include http://127.0.0.1:8765/health
-curl --include http://127.0.0.1:8765/ready
-```
-
-`/health` returns 200 while the process is serving. `/ready` deliberately returns
-503 with `not_configured` component statuses until real adapters are wired. Stop
-the server with Ctrl+C. No microphone controls, transcripts or tool execution are
-exposed through HTTP at this stage.
-
-The [architecture and lifecycle guide](docs/architecture.md) describes the
-controller's typed interfaces, event schemas, cancellation and error recovery.
 Tests exercise complete simulated turns with fake adapters and synthetic audio;
 they require no GPU, model downloads or microphone access.
 
-## Audio and conversation development
+## Developer notes
 
-Phase 3 adds isolated microphone capture, input-device selection, recording limits,
-16 kHz normalization, Silero silence filtering and local CPU/int8 Whisper. Run an
-explicit five-second microphone-to-transcript check with your current input index:
+These are diagnostic tools for working on individual parts of the pipeline. To run
+the full assistant, use the [Quick start](#quick-start) instead.
+
+### Microphone-to-transcript diagnostic
+
+Run an explicit five-second microphone-to-transcript check with your current input
+device index:
 
 ```bash
 uv run --offline --locked python -m voice_assistant.transcribe --device 23 --seconds 5
@@ -81,14 +109,32 @@ The model loads before capture opens. Speak when `State: listening` appears.
 Ctrl+C cancels and releases resources. This diagnostic displays the transcript in
 your terminal and writes no recordings or history files. See
 [Ubuntu audio setup](docs/setup-ubuntu.md) for device enumeration, local model
-requirements, silence/recovery checks and limitations. Start the Qwen server using
-the [local Qwen setup](docs/desktop-development.md#start-qwen), then restart the desktop
-backend and UI to enable streamed answers and spoken playback. The
-[Phase 5 checklist](docs/desktop-development.md#phase-5-speech-and-playback-acceptance)
-covers output selection, cancellation and failure recovery. The health server remains
-read-only. To try the authenticated hold-to-talk preview, follow the
-[desktop development guide](docs/desktop-development.md). It includes connection
-setup, native prerequisites and the remaining manual acceptance checks.
+requirements, silence/recovery checks and limitations. The
+[speech and playback checklist](docs/desktop-development.md#phase-5-speech-and-playback-acceptance)
+covers output selection, cancellation and failure recovery in the desktop app.
+
+### Health diagnostic server
+
+A lightweight, read-only server for checking that the backend process starts and
+serves HTTP. It does not load models or open audio devices, so it is not the way to
+run the assistant.
+
+```bash
+uv run --locked python -m voice_assistant
+```
+
+It binds to `127.0.0.1:8765` (stop it before starting the desktop backend, which
+uses the same port). In another terminal:
+
+```bash
+curl --include http://127.0.0.1:8765/health
+curl --include http://127.0.0.1:8765/ready
+```
+
+`/health` returns 200 while the process is serving. Because this server runs
+without any engines attached, `/ready` returns 503 and reports each component as
+`not_configured`; that is expected here. Stop the server with Ctrl+C. It exposes no
+microphone controls, transcripts or tool execution.
 
 ## GitHub Actions
 
@@ -105,9 +151,10 @@ required check in a branch ruleset. These repository settings have not been chan
 
 The `Desktop checks` job installs locked npm dependencies, tests controls, builds
 the frontend and checks the native Tauri shell with Rust 1.98.1 and Ubuntu development
-libraries. Its first hosted run is pending. Hosted CI uses fake adapters and synthetic fixtures; real GPU, microphone, playback and
-offline acceptance checks remain target-laptop verification. Delivery automation is deferred until
-the first working milestone; this workflow does not publish releases.
+libraries. Its first hosted run is pending. Hosted CI uses fake adapters and synthetic
+fixtures; real GPU, microphone, playback and offline acceptance checks remain
+target-laptop verification. Delivery automation is deferred until the first working
+milestone; this workflow does not publish releases.
 
 See [development tooling notes](docs/development-tooling.md) for licenses,
 network access and the CI/CD roadmap.
