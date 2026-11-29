@@ -330,3 +330,56 @@ require microphone-off and no active turn. The UI exposes Preparing speech,
 Speaking to you and Stop speaking. Escape, blur, microphone-off and disconnect use
 the same cancellation path; completed messages remain visible. Device selection
 is session-only. No output stream opens during startup or device enumeration.
+
+## Agent tool framework
+
+This is step 1 of the [agent plan](agent-plan.md). It adds the machinery for the
+model to call tools, tested only with inert fixture tools. **No real tools are
+registered and the desktop runtime still builds its controller without tools**, so
+the running assistant behaves exactly as before.
+
+| Module | Responsibility |
+| --- | --- |
+| `agent/tools.py` | `Tool` (name, Pydantic argument model, `Permission`, timeout ≤ 30 s, `run`, `describe`), bounded `ToolResult`, `ToolError`, and the `ToolRegistry` allowlist (≤ 16 tools) |
+| `agent/policy.py` | `ToolPolicy` turns a raw `ToolCall` into a validated `Proposal` or a `Rejected` reason; `Confirmations` holds one single-use, expiring approval |
+| `contracts.py` | `ToolSpec`, `ToolCall`, `ToolCalls` (1–3 per reply), `ToolExchange` and the `ToolModel` protocol |
+
+**Policy.** A call is rejected unless its name is registered and its arguments are a
+JSON object (≤ 4 KB) that validates against the tool's model, with no extra fields.
+Rejection reasons list field names only, never the rejected values. A proposal
+carries a SHA-256 digest of the tool name plus its validated arguments in canonical
+JSON, so equivalent spellings of the same arguments match and any change does not.
+
+**Loop.** When `Controller(..., tools=registry)` is given a non-empty registry, its
+language model must implement `ToolModel`, or construction fails. After
+transcription the controller calls `respond_with_tools` with the history, this
+turn's earlier exchanges and the tool specs. A text reply ends the loop as before. A
+`ToolCalls` reply enters `acting`, and each call is checked, confirmed if needed, run
+and returned to the model as JSON (`{"ok", "result"|"error", "data"?}`) before going
+back to `thinking`. At most `MAX_TOOL_CALLS = 3` calls are attempted per turn,
+including rejected or declined ones. After that the model is offered no tools; if it
+still proposes some, the fixed `STEP_LIMIT_ANSWER` is spoken. Tool exchanges stay
+within the turn; only the final answer enters history.
+
+**Execution.** Tools run under their own timeout inside the controller's bounded
+`_perform`. `ToolError` messages are passed on, while any other exception or timeout
+becomes a generic failure result, so a failing tool does not fail the turn.
+Cancellation, microphone-off and disconnect cancel a running tool, skip the
+remaining calls, and report steps already taken rather than undoing them.
+
+**Confirmation.** A `Permission.CONFIRM` tool pauses in `acting`. The controller
+issues a random ID bound to the call ID and argument digest, exposes it as
+`pending_confirmation`, and emits one `confirmation` event with the tool's
+plain-words prompt and expiry (`Deadlines.confirmation`, default 30 s). Approval or
+decline goes through `controller.confirm(id, approve)`, which rejects stale,
+replayed, already-decided and expired IDs. Expiry, decline, cancellation or a newer
+request all count as no, and the model is told the action was not approved.
+
+**Events and logs.** `tool` events report `proposed`, `rejected`, `started`,
+`finished`, `failed`, `declined` or `cancelled`, with an optional detail of up to
+500 characters. That detail is user-visible text and may contain user content,
+like messages. Logs record only the tool name and status.
+
+Not yet done: `LlamaClient` tool-call parsing (step 2); the transport `confirm`
+command, snapshot field, UI, spoken confirmation questions and voice approval
+(step 3); and any real tools (steps 4–6).
