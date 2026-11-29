@@ -1,6 +1,6 @@
 # Agentic assistant plan
 
-Status: steps 1 (tool framework) and 2 (LLM tool calling) implemented; steps 3–7 not started. This plan turns the voice assistant into an agent
+Status: steps 1–3 (tool framework, LLM tool calling, confirmation UI) implemented; steps 4–7 not started. This plan turns the voice assistant into an agent
 that can carry out simple desktop actions by voice. It builds on the accepted Phase 5
 push-to-talk flow and follows the tool-safety rules in `AGENTS.md`.
 
@@ -152,6 +152,15 @@ chose correctly in 130 of 130 trials. Steps 4–6 must reuse those descriptions.
 | A second model call after each action adds latency | Simple single actions can use a short fixed confirmation sentence ("Done, volume is at 40%") without another model call. |
 | Speaking a confirmation question while the user is about to talk | Hold-to-talk interrupts speech playback, as Stop does today. |
 | Reminders introduce disk writes and background work | One small JSON file, bounded size, no transcripts; scheduler stops cleanly with the backend. |
+
+## Known issue for step 5: focus loss cancels the turn
+
+Switching away from the window turns the microphone off, and mic-off cancels the
+whole turn. That is the existing privacy rule. When `open_app` or `open_website`
+opens a window, that window takes focus, so the assistant would cancel its own
+reply after acting. Before step 5, decide on a fix, for example: let focus loss
+stop only recording, not the work after it; or have the backend ignore one blur
+right after it launches a window. Keep Escape and Stop cancelling everything.
 
 ## Open questions
 

@@ -120,7 +120,10 @@ export class VoiceClient {
   }
   async press() {
     const state = this.view.snapshot;
-    if (this.starting || this.holding || !state?.ready || !state.microphone_enabled || state.busy || state.state !== "idle") return;
+    // A pending confirmation accepts one spoken yes/no inside the current turn.
+    const answer = !!state?.confirmation && !state.answering;
+    if (this.starting || this.holding || !state?.ready || !state.microphone_enabled
+      || (!answer && (state.busy || state.state !== "idle"))) return;
     this.starting = this.holding = true;
     this.update({ error: "", note: "" });
     try {
@@ -131,6 +134,12 @@ export class VoiceClient {
       }
     } catch (error) { this.holding = false; this.report(error); }
     finally { this.starting = false; }
+  }
+  async confirm(approve: boolean) {
+    const request = this.view.snapshot?.confirmation;
+    if (!request) return;
+    try { await this.send("confirm", { confirmation_id: request.id, approve }); }
+    catch { this.update({ note: "That request is no longer waiting for an answer." }); }
   }
   release = () => {
     this.holding = false;

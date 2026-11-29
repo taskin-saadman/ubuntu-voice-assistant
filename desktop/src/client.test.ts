@@ -5,7 +5,9 @@ import { parsePacket, type Snapshot } from "./protocol";
 export const snapshot: Snapshot = {
   kind: "snapshot", version: 1, sequence: 0, state: "idle", busy: false,
   microphone_enabled: true, turn_id: null, ready: true, device: null, output_device: null, outputs: [], preparing_speech: false, draft: "", devices: [], messages: [],
+  confirmation: null, answering: false, tools: [],
 };
+const request = { id: "abc_123", call_id: "c1", tool: "lock_screen", prompt: "Lock the screen", expires_in: 30 };
 class FakeSocket {
   static OPEN = 1;
   static latest: FakeSocket;
@@ -103,4 +105,47 @@ test.each([
   { output_device: -1 },
 ])("rejects malformed playback snapshot fields", fields => {
   expect(() => parsePacket(JSON.stringify({ ...snapshot, ...fields }))).toThrow();
+});
+test("hold-to-talk answers a pending confirmation even though the turn is busy", async () => {
+  const socket = connect();
+  socket.packet({ ...snapshot, sequence: 3, state: "acting", busy: true, turn_id: "turn", confirmation: request });
+  const pressing = client.press();
+  expect(socket.sent[1]).toMatchObject({ action: "start" });
+  socket.ack(1, "turn"); await pressing; client.release();
+  expect(socket.sent[2]).toMatchObject({ action: "release", turn_id: "turn" }); socket.ack(2);
+  socket.packet({ ...snapshot, sequence: 4, state: "acting", busy: true, confirmation: request, answering: true });
+  await client.press();
+  expect(socket.sent.length).toBe(3);  // Only one spoken answer at a time.
+  socket.packet({ ...snapshot, sequence: 5, state: "acting", busy: true });
+  await client.press();
+  expect(socket.sent.length).toBe(3);  // Busy without a confirmation still blocks.
+});
+test("confirm sends the pending ID and a stale answer becomes a note", async () => {
+  const socket = connect();
+  await client.confirm(true);
+  expect(socket.sent.length).toBe(1);  // Nothing pending: nothing sent.
+  socket.packet({ ...snapshot, sequence: 3, state: "acting", busy: true, confirmation: request });
+  const confirming = client.confirm(false);
+  expect(socket.sent[1]).toMatchObject({ action: "confirm", confirmation_id: "abc_123", approve: false });
+  socket.packet({ kind: "ack", id: socket.sent[1].id, turn_id: null, error: "Control failed." });
+  await confirming;
+  expect(client.getSnapshot().note).toBe("That request is no longer waiting for an answer.");
+  expect(client.getSnapshot().connection).toBe("connected");
+});
+test.each([
+  { confirmation: { ...request, prompt: "x".repeat(301) } },
+  { confirmation: { ...request, expires_in: 0 } },
+  { confirmation: { ...request, id: undefined } },
+  { answering: "no" },
+  { tools: [{ call_id: "c1", tool: "lock_screen", status: "exploded", detail: null }] },
+  { tools: [{ call_id: "c1", tool: "lock_screen", status: "finished", detail: "x".repeat(501) }] },
+  { tools: Array(17).fill({ call_id: "c1", tool: "t", status: "finished", detail: null }) },
+  { tools: undefined },
+])("rejects malformed agent snapshot fields", fields => {
+  expect(() => parsePacket(JSON.stringify({ ...snapshot, ...fields }))).toThrow();
+});
+test("accepts a valid agent snapshot", () => {
+  const packet = parsePacket(JSON.stringify({ ...snapshot, state: "acting", confirmation: request,
+    tools: [{ call_id: "c1", tool: "lock_screen", status: "proposed", detail: "Lock the screen" }] }));
+  expect(packet.kind).toBe("snapshot");
 });

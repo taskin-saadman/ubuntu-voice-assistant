@@ -143,3 +143,15 @@ class Confirmations:
             self._pending.consumed = True
             self._pending.decided.set()
         self._pending = None
+
+
+# Whole replies only: "yes but not now" or a misheard word is not approval.
+APPROVALS = frozenset(
+    {"yes", "yes please", "yeah", "yep", "sure", "confirm", "do it", "yes do it", "go ahead"}
+)
+
+
+def spoken_approval(transcript: str) -> bool:
+    """True only for a short, unambiguous yes; anything else counts as no."""
+    words = "".join(c if c.isalnum() or c.isspace() else " " for c in transcript.lower())
+    return " ".join(words.split()) in APPROVALS

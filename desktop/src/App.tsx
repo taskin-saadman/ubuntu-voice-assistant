@@ -1,5 +1,46 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { VoiceClient } from "./client";
+import type { Confirmation, ToolActivity } from "./protocol";
+
+const toolIcons: Record<ToolActivity["status"], string> = {
+  proposed: "…", started: "↻", finished: "✓", failed: "!", rejected: "✕", declined: "✕", cancelled: "■",
+};
+const toolWords: Record<ToolActivity["status"], string> = {
+  proposed: "Proposed", started: "Running", finished: "Done", failed: "Failed", rejected: "Not allowed",
+  declined: "Not approved", cancelled: "Stopped",
+};
+const toolName = (name: string) => name.charAt(0).toUpperCase() + name.slice(1).replaceAll("_", " ");
+
+function ToolRow({ activity }: { activity: ToolActivity }) {
+  return <article className={`tool-row ${activity.status}`} aria-label={`${toolName(activity.tool)}: ${toolWords[activity.status]}`}>
+    <span className="tool-icon" aria-hidden="true">{toolIcons[activity.status]}</span>
+    <span><strong>{toolName(activity.tool)}</strong> · {toolWords[activity.status]}
+      {activity.detail && <span className="tool-detail">{activity.detail}</span>}</span>
+  </article>;
+}
+
+function ConfirmPanel({ request, answering, onAnswer }: {
+  request: Confirmation; answering: boolean; onAnswer: (approve: boolean) => void;
+}) {
+  const [left, setLeft] = useState(Math.ceil(request.expires_in));
+  useEffect(() => {
+    const deadline = Date.now() + request.expires_in * 1000;
+    setLeft(Math.ceil(request.expires_in));
+    const timer = setInterval(() => setLeft(Math.max(0, Math.ceil((deadline - Date.now()) / 1000))), 250);
+    return () => clearInterval(timer);
+  }, [request.id, request.expires_in]);
+  const prompt = request.prompt.endsWith("?") ? request.prompt : `${request.prompt}?`;
+  return <section className="confirm" role="alertdialog" aria-labelledby="confirm-prompt" aria-describedby="confirm-help">
+    <div className="eyebrow">NEEDS YOUR OK</div>
+    <p className="confirm-prompt" id="confirm-prompt">{prompt}</p>
+    <p className="small" id="confirm-help">{answering ? "Listening for yes or no…"
+      : `Confirm, cancel, or hold to talk and say yes or no. Expires in ${left}s.`}</p>
+    <div className="confirm-actions">
+      <button className="secondary" disabled={answering} onClick={() => onAnswer(false)}>Cancel</button>
+      <button className="approve" disabled={answering} onClick={() => onAnswer(true)}>Confirm</button>
+    </div>
+  </section>;
+}
 
 export function App({ client }: { client: VoiceClient }) {
   const view = useSyncExternalStore(client.subscribe, client.getSnapshot);
@@ -9,13 +50,14 @@ export function App({ client }: { client: VoiceClient }) {
   const messagesRef = useRef<HTMLDivElement>(null);
   const followMessages = useRef(true);
   const snapshot = view.snapshot;
+  const lastUser = snapshot?.messages.map(m => m.role).lastIndexOf("user") ?? -1;
   const connected = view.connection === "connected";
   const enabled = snapshot?.microphone_enabled ?? false;
   const state = snapshot?.state ?? "idle";
   useEffect(() => {
     const element = messagesRef.current;
     if (element && followMessages.current) element.scrollTop = element.scrollHeight;
-  }, [snapshot?.messages.length, snapshot?.draft]);
+  }, [snapshot?.messages.length, snapshot?.draft, snapshot?.tools]);
   useEffect(() => {
     if (!connected || !enabled || state === "error" || state === "transcribing") {
       heldRef.current = false; setHeld(false);
@@ -38,12 +80,16 @@ export function App({ client }: { client: VoiceClient }) {
       client.disconnect();
     };
   }, [client]);
-  const canTalk = connected && snapshot?.ready && enabled && state === "idle" && !snapshot.busy;
+  const confirmation = snapshot?.confirmation ?? null;
+  const answering = snapshot?.answering ?? false;
+  const canTalk = connected && snapshot?.ready && enabled
+    && ((state === "idle" && !snapshot.busy) || (!!confirmation && !answering));
   const label = !connected ? "Connect to begin" : view.preparing ? "Loading speech model"
     : !snapshot?.ready ? "Speech model not loaded" : !enabled ? "Microphone disabled"
     : state === "idle" ? "Ready when you are" : state === "listening" ? "Listening to you"
     : state === "transcribing" ? "Turning speech into text" : state === "thinking" ? (snapshot?.preparing_speech ? "Preparing speech" : "Thinking about your question")
     : state === "speaking" ? "Speaking to you"
+    : state === "acting" ? (answering ? "Listening for yes or no" : confirmation ? "Waiting for your OK" : "Working on it")
     : state === "error" ? "Let’s try again" : state;
 
   return <main className="app">
@@ -55,7 +101,10 @@ export function App({ client }: { client: VoiceClient }) {
         <h1>A thought.<br /><span>A conversation.</span></h1>
         <div className={`orb-stage ${state}`} aria-hidden="true"><div className="orb-halo" /><div className="orb" /><div className="orb-ring" /></div>
         <p className="state" role="status">{label}</p>
-        <p className="hint">{state === "listening" ? "Release to transcribe." : "Your voice stays on this laptop."}</p>
+        <p className="hint">{state === "listening" ? "Release to transcribe."
+          : answering ? "Release when you’ve answered." : "Your voice stays on this laptop."}</p>
+        {confirmation && <ConfirmPanel request={confirmation} answering={answering}
+          onAnswer={approve => void client.confirm(approve)} />}
         <button className={`talk ${held ? "held" : ""}`} disabled={!canTalk && !held}
           onPointerDown={event => {
             if (event.button !== 0 || !canTalk) return;
@@ -68,10 +117,11 @@ export function App({ client }: { client: VoiceClient }) {
             if ((event.key === " " || event.key === "Enter") && !event.repeat && canTalk) { event.preventDefault(); press(); }
           }}
           onKeyUp={event => { if (event.key === " " || event.key === "Enter") { event.preventDefault(); release(); } }}>
-          <span aria-hidden="true">◉</span> {held ? "Release to transcribe" : "Hold to talk"}
+          <span aria-hidden="true">◉</span> {held ? (confirmation ? "Release to answer" : "Release to transcribe")
+            : confirmation ? "Hold to answer" : "Hold to talk"}
         </button>
         <span className="keyboard-hint">Hold Space or Enter when focused · Esc turns the microphone off</span>
-        {connected && snapshot?.busy && (state === "thinking" || state === "transcribing" || state === "speaking") &&
+        {connected && snapshot?.busy && (state === "thinking" || state === "transcribing" || state === "acting" || state === "speaking") &&
           <button className="quiet" onClick={cancel}>{state === "speaking" ? "Stop speaking" : "Stop response"}</button>}
         <button className={`mic-toggle ${enabled ? "enabled" : ""}`} role="switch" aria-checked={enabled}
           disabled={!connected || (!enabled && (!snapshot?.ready || view.preparing || snapshot.busy))}
@@ -117,8 +167,12 @@ export function App({ client }: { client: VoiceClient }) {
               followMessages.current = el.scrollHeight - el.clientHeight - el.scrollTop < 48;
             }}>
             {!snapshot?.messages.length ? <div className="empty"><span aria-hidden="true">〰</span><h3>Start with your voice</h3><p>Your words will appear here.<br />Speech recognition runs locally.</p></div>
-              : snapshot.messages.map((message, index) => <article className="message" key={index}>
-                <span className="speaker">{message.role === "user" ? "YOU" : "ASSISTANT"}</span><p>{message.content}</p></article>)}
+              : snapshot.messages.map((message, index) => <Fragment key={index}>
+                <article className="message">
+                  <span className="speaker">{message.role === "user" ? "YOU" : "ASSISTANT"}</span><p>{message.content}</p></article>
+                {/* This turn's actions sit between the request and the answer. */}
+                {index === lastUser && snapshot.tools.map((activity, row) => <ToolRow activity={activity} key={`tool-${row}`} />)}
+              </Fragment>)}
             {state === "thinking" && snapshot?.draft && <article className="message" aria-label="Reply in progress" aria-live="off">
               <span className="speaker">ASSISTANT · WRITING</span><p>{snapshot.draft}</p>
             </article>}

@@ -6,11 +6,12 @@ import type { View, VoiceClient } from "./client";
 function fixture() {
   let view: View = { connection: "connected", error: "", note: "", preparing: false,
     snapshot: { kind: "snapshot", version: 1, sequence: 0, state: "idle", busy: false,
-      microphone_enabled: true, turn_id: null, ready: true, device: null, output_device: null, outputs: [], preparing_speech: false, draft: "", devices: [], messages: [] } };
+      microphone_enabled: true, turn_id: null, ready: true, device: null, output_device: null, outputs: [], preparing_speech: false, draft: "", devices: [], messages: [],
+      confirmation: null, answering: false, tools: [] } };
   let notify = () => {};
   const client = { getSnapshot: () => view, subscribe: (fn: () => void) => { notify = fn; return () => {}; },
     press: vi.fn(), release: vi.fn(), suspend: vi.fn(), disconnect: vi.fn(), prepare: vi.fn(),
-    microphone: vi.fn(), selectDevice: vi.fn(), selectOutput: vi.fn(), reset: vi.fn(), connect: vi.fn() };
+    microphone: vi.fn(), selectDevice: vi.fn(), selectOutput: vi.fn(), reset: vi.fn(), connect: vi.fn(), confirm: vi.fn() };
   render(<App client={client as unknown as VoiceClient} />);
   return { client, change: (next: Partial<View>) => act(() => { view = { ...view, ...next }; notify(); }) };
 }
@@ -95,4 +96,51 @@ test("output selection is restricted to microphone-off idle sessions", () => {
   expect(client.selectOutput).toHaveBeenLastCalledWith(null);
   change({ snapshot: { ...initial, microphone_enabled: false, busy: true } });
   expect(select.disabled).toBe(true);
+});
+const request = { id: "abc", call_id: "c1", tool: "lock_screen", prompt: "Lock the screen", expires_in: 30 };
+test("confirmation panel asks, counts down and sends the decision", () => {
+  vi.useFakeTimers();
+  try {
+    const { client, change } = fixture(); const initial = client.getSnapshot().snapshot!;
+    change({ snapshot: { ...initial, state: "acting", busy: true, turn_id: "t", confirmation: request } });
+    const dialog = screen.getByRole("alertdialog", { name: "Lock the screen?" });
+    expect(dialog.textContent).toContain("Expires in 30s");
+    expect(screen.getByText("Waiting for your OK")).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(5000); });
+    expect(dialog.textContent).toContain("Expires in 25s");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(client.confirm).toHaveBeenLastCalledWith(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(client.confirm).toHaveBeenLastCalledWith(false);
+    const talk = screen.getByRole("button", { name: /Hold to answer/ }) as HTMLButtonElement;
+    expect(talk.disabled).toBe(false);
+    fireEvent.keyDown(talk, { key: " " }); expect(client.press).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Stop response" })).toBeTruthy();
+  } finally { vi.useRealTimers(); }
+});
+test("while answering by voice the buttons and hold control are disabled", () => {
+  const { client, change } = fixture(); const initial = client.getSnapshot().snapshot!;
+  change({ snapshot: { ...initial, state: "acting", busy: true, confirmation: request, answering: true } });
+  expect(screen.getByText("Listening for yes or no")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Confirm" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: /Hold to answer/ }) as HTMLButtonElement).disabled).toBe(true);
+  change({ snapshot: { ...initial, state: "acting", busy: true } });
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(screen.getByText("Working on it")).toBeTruthy();
+  expect((screen.getByRole("button", { name: /Hold to talk/ }) as HTMLButtonElement).disabled).toBe(true);
+});
+test("tool rows sit between the request and the answer and escape their text", () => {
+  const { client, change } = fixture(); const initial = client.getSnapshot().snapshot!;
+  change({ snapshot: { ...initial, messages: [
+    { role: "user", content: "Earlier" }, { role: "assistant", content: "Earlier answer" },
+    { role: "user", content: "Open Spotify and mute" }, { role: "assistant", content: "Spotify is open." },
+  ], tools: [
+    { call_id: "a", tool: "open_app", status: "finished", detail: "<img src=x onerror=alert(1)>" },
+    { call_id: "b", tool: "set_volume", status: "declined", detail: null },
+  ] } });
+  const items = [...document.querySelectorAll(".messages > article")].map(el => el.getAttribute("aria-label") ?? el.textContent);
+  expect(items).toEqual(["YOUEarlier", "ASSISTANTEarlier answer", "YOUOpen Spotify and mute",
+    "Open app: Done", "Set volume: Not approved", "ASSISTANTSpotify is open."]);
+  expect(document.querySelector(".messages img")).toBeNull();
+  expect(screen.getByText("<img src=x onerror=alert(1)>")).toBeTruthy();
 });
